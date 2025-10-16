@@ -25,6 +25,12 @@ from langchain.prompts.chat import (
     SystemMessagePromptTemplate,
     HumanMessagePromptTemplate
 )
+import aiofiles
+import asyncio
+from pathlib import Path
+
+UPLOAD_DIR = Path("resumes")
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ==== Load config ====
@@ -66,7 +72,7 @@ async def health_check():
 
     services = {
         "database": "in-memory",   # simulated
-        "storage": "in-memeory",    # simulated
+        "Cloud_storage": "None",    # simulated
         "ai_service": "unknown"
     }
 
@@ -137,11 +143,16 @@ async def list_resumes():
             "id": job_id,
             "file_name": data.get("file_name"),
             "file_path": data.get("file_name"),
-            "status": "available" if file_exists else "missing"
+            "status": data.get("status", "unknown"),
         })
 
     return {"count": len(resumes), "resumes": resumes}
 
+import os
+from pathlib import Path
+
+UPLOAD_DIR = Path("resumes")
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 @app.post(
     "/resumes/upload",
@@ -151,81 +162,167 @@ async def list_resumes():
     tags=["Resume Processing"],
 )
 async def upload_resume(
-    file: UploadFile = File(..., description="Resume file to upload"),
+    files: List[UploadFile] = File(..., description="One or more resume files to upload"),
     extractTechnologies: Optional[bool] = Form(False),
     performOCR: Optional[bool] = Form(False),
     enhanceWithAI: Optional[bool] = Form(False),
     anonymize: Optional[bool] = Form(False),
     language: Optional[str] = Form("en"),
+    user_disk_storage: Optional[bool] = Form(False),   
 ):
-    """
-    Upload a resume file for AI-powered parsing and data extraction.
-    Supports PDF, DOCX, TXT, and image formats with OCR.
-    """
-
-    # --- File validation ---
     MAX_SIZE_MB = 10
     SUPPORTED_FORMATS = {"pdf", "docx", "doc", "txt", "jpg", "png"}
 
-    filename = file.filename
-    content_type = file.content_type or ""
-    content = await file.read()
-    file_size = len(content)
-    await file.seek(0)
+    job_ids = []
 
-    # Check size
-    if file_size > MAX_SIZE_MB * 1024 * 1024:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=ErrorResponse(
-                error="FILE_TOO_LARGE",
-                message=f"File size exceeds maximum limit of {MAX_SIZE_MB}MB",
-                details={"maxSize": f"{MAX_SIZE_MB}MB", "receivedSize": f"{round(file_size/1024/1024, 2)}MB"},
-            ).dict(),
-        )
+    for file in files:
+        filename = file.filename
+        ext = filename.split(".")[-1].lower()
 
-    # Check format
-    ext = filename.split(".")[-1].lower()
-    if ext not in SUPPORTED_FORMATS:
-        raise HTTPException(
-            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail=ErrorResponse(
-                error="UNSUPPORTED_FORMAT",
-                message="File format not supported",
-                details={"supportedFormats": list(SUPPORTED_FORMATS), "receivedFormat": ext},
-            ).dict(),
-        )
+        if ext not in SUPPORTED_FORMATS:
+            raise HTTPException(status_code=415, detail=f"Unsupported format for {filename}")
 
-    # --- Store in memory ---
-    job_id = str(uuid.uuid4())
-    options = ProcessingOptions(
-        extractTechnologies=extractTechnologies,
-        performOCR=performOCR,
-        enhanceWithAI=enhanceWithAI,
-        anonymize=anonymize,
-        language=language   ,
-    )
+        job_id = str(uuid.uuid4())
+
+        if user_disk_storage:
+            # ✅ Save file on disk
+            file_path = UPLOAD_DIR / f"{job_id}_{filename}"
+            content = await file.read()
+            if len(content) > MAX_SIZE_MB * 1024 * 1024:
+                raise HTTPException(status_code=413, detail=f"File {filename} too large")
+
+            async with aiofiles.open(file_path, "wb") as f:
+                await f.write(content)
+
+            resume_store[job_id] = {
+                "file_name": filename,
+                "file_path": str(file_path),   # store path
+                "options": ProcessingOptions(
+                    extractTechnologies=extractTechnologies,
+                    performOCR=performOCR,
+                    enhanceWithAI=enhanceWithAI,
+                    anonymize=anonymize,
+                    language=language,
+                ).dict(),
+                "status": "processing",
+            }
+
+        else:
+            # ✅ Keep file in memory
+            content = await file.read()
+            if len(content) > MAX_SIZE_MB * 1024 * 1024:
+                raise HTTPException(status_code=413, detail=f"File {filename} too large")
+
+            resume_store[job_id] = {
+                "file_name": filename,
+                "file_bytes": content,  # keep in memory
+                "options": ProcessingOptions(
+                    extractTechnologies=extractTechnologies,
+                    performOCR=performOCR,
+                    enhanceWithAI=enhanceWithAI,
+                    anonymize=anonymize,
+                    language=language,
+                ).dict(),
+                "status": "processing",
+            }
+
+        # 🔹 Fire async task
+        asyncio.create_task(process_resume(job_id, user_disk_storage))
+        job_ids.append(job_id)
+
+    # ⏳ Estimate processing time → grows like 3, 9, 18, 30...
+    estimated_time = (len(job_ids) * (len(job_ids) + 1) // 2) * 3
+
+    if len(job_ids) == 1:
+        response = UploadResponse(
+            id=job_ids[0],
+            status="processing",
+            message="Resume uploaded successfully",
+            estimatedProcessingTime=estimated_time,
+            webhookUrl=None,
+        ).dict()
+    else:
+        response = {
+            "jobs": [
+                UploadResponse(
+                    id=j_id,
+                    status="processing",
+                    message="Resume uploaded successfully",
+                    estimatedProcessingTime=estimated_time,
+                    webhookUrl=None,
+                ).dict()
+                for j_id in job_ids
+            ]
+        }
+
+    return JSONResponse(content=response, status_code=status.HTTP_202_ACCEPTED)
 
 
-    resume_store[job_id] = {
-        "file_name": filename,
-        "file_bytes": content,
-        "options": options.dict(),
-        "status": "processing",
-    }
+# ✅ Updated processor
+async def process_resume(job_id: str, user_disk_storage: bool):
+    try:
+        job = resume_store[job_id]
 
-    # --- Response ---
-    response = UploadResponse(
-        id=job_id,
-        status="processing",
-        message="Resume uploaded successfully",
-        estimatedProcessingTime=30,
-        webhookUrl=None,
-    )
-    return JSONResponse(content=response.dict(), status_code=status.HTTP_202_ACCEPTED)
+        if user_disk_storage:
+            file_path = job["file_path"]
+            suffix = os.path.splitext(file_path)[-1].lower()
+        else:
+            # Write memory bytes to temp file just for processing
+            suffix = os.path.splitext(job["file_name"])[-1].lower()
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(job["file_bytes"])
+                file_path = tmp.name
 
+        # Extract text depending on file type
+        if suffix == ".pdf":
+            text = extract_text_from_pdf(file_path)
+        elif suffix == ".docx":
+            text = extract_text_from_docx(file_path)
+        elif suffix == ".txt":
+            text = extract_text_from_txt(file_path)
+        else:
+            resume_store[job_id]["status"] = "failed"
+            resume_store[job_id]["error"] = f"Unsupported file type {suffix}"
+            return
+
+        # Run entity extraction
+        parsed_resume = extract_resume_entities(text)
+
+        # Save results back
+        resume_store[job_id]["parsed_resume"] = parsed_resume
+        resume_store[job_id]["status"] = "completed"
+
+    except Exception as e:
+        resume_store[job_id]["status"] = "failed"
+        resume_store[job_id]["error"] = str(e)
 
 # ==== Extra endpoint to fetch job data (for later use) ====
+
+@app.get("/resumes/{job_id}", tags=["Resume"])
+async def get_resume(job_id: str):
+    if job_id not in resume_store:
+        raise HTTPException(status_code=404, detail="Job ID not found")
+
+    job = resume_store[job_id]
+
+    return {
+        "id": job_id,
+        "file_name": job["file_name"],
+        "status": job["status"],
+        "parsed_resume": job.get("parsed_resume"),
+    }
+
+@app.get("/resumes/{id}/status")
+async def get_processing_status(id: str):
+    if id not in resume_store:
+        raise HTTPException(status_code=404, detail="Job ID not found")
+
+    job = resume_store[id]
+
+    return {
+        "id": id,
+        "status": job.get("status", "processing")
+    }
 
 # ----------------- TEXT EXTRACTION -----------------
 def extract_text_from_pdf(file_path: str) -> str:
@@ -301,7 +398,7 @@ def extract_resume_entities(text: str):
         - If missing, set "" or [].
         - Extract up to 10 skills.
         - For college_name, return highest degree institution.
-        - Think before extracting the total work_experience in years (e.g. 3.5). 
+        - Think before extracting the total work_experience in years (e.g. 3.5, 6.5, 7.8). 
         - for certifications, return list of certifications only (no dates).
         - for projects, return list of project titles only (no descriptions or links).
         - Do not add any fields not mentioned above.
@@ -326,47 +423,99 @@ def extract_resume_entities(text: str):
     except json.JSONDecodeError:
         return {"error": "Failed to parse JSON", "raw_output": raw}
     
-# ----------------- API -----------------
-# @app.get("/resumes/{job_id}", tags=["Resume"])
-async def get_resume(job_id: str):
+
+class JobMatchingRequest(BaseModel):
+    resumeId: str
+    jd_text: dict
+
+@app.post(
+    "/resumes/match",
+    summary="Match Resume with Job Description",
+    tags=["Resume Processing"],
+)
+async def match_resume_with_job(payload: JobMatchingRequest):
+    id = payload.resumeId
+    jd_text = payload.jd_text
+
+    if id not in resume_store:
+        raise HTTPException(status_code=404, detail="Resume not found")
+
+    resume = resume_store[id]
+
+    if "parsed_resume" not in resume:
+        raise HTTPException(status_code=400, detail="Resume not yet processed")
+
+    # Prepare LLM prompt
+    prompt = f"""
+    You are a resume-job matching engine.
+    Compare the following Resume and Job Description.
+    Think before assigning the scores and recommendations.
+
+    ⚠️ Important instructions:
+    1. RETURN ONLY valid JSON.  
+    2. DO NOT include any text, explanation, commentary, or extra words.  
+    3. Ensure JSON is properly formatted with no trailing commas.  
+    4. Follow this schema exactly:
+
+
+    Resume:
+    {resume['parsed_resume']}
+    
+    Job Description:
+    {jd_text}
+    
+    JSON Schema:
+    {{
+      "matchId": "match-<uuid>",
+      "resumeId": "{id}",
+      "jobTitle": "<string>",
+      "company": "<string>",
+      "matchingResults": {{
+        "overallScore": <int 0-100>,
+        "confidence": <float 0-1>,
+        "recommendation": "Strong Match | Moderate Match | Weak Match",
+        "categoryScores": {{
+          "skillsMatch": {{"score": <int>, "weight": 35}},
+          "experienceMatch": {{"score": <int>, "weight": 25}},
+          "educationMatch": {{"score": <int>, "weight": 15}},
+          "roleAlignment": {{"score": <int>, "weight": 15}},
+          "locationMatch": {{"score": <int>, "weight": 10}}
+        }},
+        "strengthAreas": [ "string" ],
+        "gapAnalysis": {{
+          "criticalGaps": [
+            {{
+              "category": "technical_skills",
+              "missing": "string",
+              "impact": "low|medium|high",
+              "suggestion": "string"
+            }}
+          ]
+        }}
+      }},
+      "explanation": {{
+        "summary": "string",
+        "keyFactors": [ "string" ],
+        "recommendations": [ "string" ]
+      }},
+    }}
     """
-    Fetch and re-parse resume for a given job_id.
-    Ensures fresh parsing output.
-    """
-    if job_id not in resume_store:
-        raise HTTPException(status_code=404, detail="Job ID not found")
 
-    job = resume_store[job_id]
+    # Call LLM
+    response = llm.invoke(prompt)
+    import re 
+    cleaned_response = re.sub(r',(\s*[\}\]])', r'\1', response.content)  # remove trailing commas
 
-    for key, value in job.items():
-        if key != "file_bytes":
-            print(f"{key}: {value}")
 
-    if "file_bytes" not in job:
-        raise HTTPException(status_code=404, detail="Stored resume file not found")
+    try:
+        print("111",cleaned_response,"2222")
+        result = json.loads(cleaned_response)
+    except Exception:
+        raise HTTPException(status_code=500, detail="LLM did not return valid JSON")
 
-    # Rebuild file from memory
-    suffix = os.path.splitext(job["file_name"])[-1].lower()
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(job["file_bytes"])
-        file_path = tmp.name
+    # Inject system fields
+    result["matchId"] = "match-" + str(uuid.uuid4())
+    result["resumeId"] = id
+    result["metadata"]["matchedAt"] = datetime.datetime.utcnow().isoformat() + "Z"
 
-    # Extract text
-    if suffix == ".pdf":
-        text = extract_text_from_pdf(file_path)
-    elif suffix == ".docx":
-        text = extract_text_from_docx(file_path)
-    elif suffix == ".txt":
-        text = extract_text_from_txt(file_path)
-    else:
-        raise HTTPException(status_code=400, detail="Unsupported file format")
-
-    # Re-parse
-    parsed_resume = extract_resume_entities(text)
-
-    return {
-        "id": job_id,
-        "file_name": job["file_name"],
-        "parsed_resume": parsed_resume,
-        "status": "re-parsed"
-    }
+    return result
